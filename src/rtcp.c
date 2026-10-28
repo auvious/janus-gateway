@@ -222,9 +222,7 @@ void janus_rtcp_swap_report_blocks(char *packet, int len, uint32_t rtx_ssrc) {
 	}
 }
 
-static void janus_rtcp_incoming_report_block(janus_rtcp_context *ctx, janus_report_block *rb);
-
-/* Helper to handle an incoming SR: triggered by a call to janus_rtcp_fix_ssrc with a valid context pointer */
+/* Helper to handle an incoming SR: triggered by a call to janus_rtcp_parse_sender_reports */
 static void janus_rtcp_incoming_sr(janus_rtcp_context *ctx, janus_rtcp_sr *sr) {
 	if(ctx == NULL)
 		return;
@@ -234,8 +232,6 @@ static void janus_rtcp_incoming_sr(janus_rtcp_context *ctx, janus_rtcp_sr *sr) {
 	uint64_t ntp = ntohl(sr->si.ntp_ts_msw);
 	ntp = (ntp << 32) | ntohl(sr->si.ntp_ts_lsw);
 	ctx->lsr = (ntp >> 16);
-	if(sr->header.rc > 0)
-		janus_rtcp_incoming_report_block(ctx, &sr->rb[0]);
 }
 
 /* Helper to handle an incoming transport-cc feedback: triggered by a call to janus_rtcp_fix_ssrc a valid context pointer */
@@ -402,8 +398,10 @@ static void janus_rtcp_rr_update_stats(rtcp_context *ctx, janus_report_block rb)
 	g_atomic_int_set(&ctx->sent_packets_since_last_rr, 0);
 }
 
-/* Helper to handle a report block, which can be carried by both SR and RR */
+/* Helper to handle an incoming report block: triggered by a call to janus_rtcp_parse_report_blocks */
 static void janus_rtcp_incoming_report_block(janus_rtcp_context *ctx, janus_report_block *rb) {
+	if(ctx == NULL || rb == NULL)
+		return;
 	double jitter = (double)ntohl(rb->jitter);
 	uint32_t fraction = ntohl(rb->flcnpl) >> 24;
 	int32_t total = ntohl(rb->flcnpl) & 0x00FFFFFF;
@@ -439,13 +437,76 @@ static void janus_rtcp_incoming_report_block(janus_rtcp_context *ctx, janus_repo
 	JANUS_LOG(LOG_HUGE, "rtt=%"SCNu32"\n", ctx->rtt);
 }
 
-/* Helper to handle an incoming RR: triggered by a call to janus_rtcp_fix_ssrc with fixssrc=0 */
-static void janus_rtcp_incoming_rr(janus_rtcp_context *ctx, janus_rtcp_rr *rr) {
-	if(ctx == NULL)
-		return;
-	/* FIXME Check the Record Blocks */
-	if(rr->header.rc > 0)
-		janus_rtcp_incoming_report_block(ctx, &rr->rb[0]);
+int janus_rtcp_parse_sender_reports(janus_rtcp_context *ctx, char *packet, int len, uint32_t ssrc) {
+	if(ctx == NULL || packet == NULL || len <= 0 || ssrc == 0)
+		return 0;
+	/* Iterate on all the SR packets, and only process the ones sent by the provided
+	 * SSRC: a compound packet may contain SRs for different media (e.g., audio and
+	 * video in the same RTCP packet, when the peer is another Janus instance) */
+	janus_rtcp_header *rtcp = (janus_rtcp_header *)packet;
+	int total = len, found = 0;
+	while(rtcp) {
+		if(!janus_rtcp_check_len(rtcp, total))
+			break;
+		if(rtcp->version != 2)
+			break;
+		if(rtcp->type == RTCP_SR && janus_rtcp_check_sr(rtcp, total)) {
+			janus_rtcp_sr *sr = (janus_rtcp_sr *)rtcp;
+			if(ntohl(sr->ssrc) == ssrc) {
+				janus_rtcp_incoming_sr(ctx, sr);
+				found++;
+			}
+		}
+		/* Is this a compound packet? */
+		int length = ntohs(rtcp->length);
+		if(length == 0)
+			break;
+		total -= length*4+4;
+		if(total <= 0)
+			break;
+		rtcp = (janus_rtcp_header *)((uint32_t*)rtcp + length + 1);
+	}
+	return found;
+}
+
+int janus_rtcp_parse_report_blocks(janus_rtcp_context *ctx, char *packet, int len, uint32_t ssrc) {
+	if(ctx == NULL || packet == NULL || len <= 0 || ssrc == 0)
+		return 0;
+	/* Iterate on all the report blocks in SR and RR packets, and only process the
+	 * ones about the provided media source SSRC: a compound packet may contain report
+	 * blocks about different media (e.g., audio and video in the same RTCP packet) */
+	janus_rtcp_header *rtcp = (janus_rtcp_header *)packet;
+	int total = len, found = 0;
+	while(rtcp) {
+		if(!janus_rtcp_check_len(rtcp, total))
+			break;
+		if(rtcp->version != 2)
+			break;
+		janus_report_block *rb = NULL;
+		if(rtcp->type == RTCP_SR && janus_rtcp_check_sr(rtcp, total)) {
+			rb = ((janus_rtcp_sr *)rtcp)->rb;
+		} else if(rtcp->type == RTCP_RR && janus_rtcp_check_rr(rtcp, total)) {
+			rb = ((janus_rtcp_rr *)rtcp)->rb;
+		}
+		if(rb != NULL) {
+			int i = 0;
+			for(i=0; i<rtcp->rc; i++) {
+				if(ntohl(rb[i].ssrc) == ssrc) {
+					janus_rtcp_incoming_report_block(ctx, &rb[i]);
+					found++;
+				}
+			}
+		}
+		/* Is this a compound packet? */
+		int length = ntohs(rtcp->length);
+		if(length == 0)
+			break;
+		total -= length*4+4;
+		if(total <= 0)
+			break;
+		rtcp = (janus_rtcp_header *)((uint32_t*)rtcp + length + 1);
+	}
+	return found;
 }
 
 gboolean janus_rtcp_check_len(janus_rtcp_header *rtcp, int len) {
@@ -574,8 +635,10 @@ int janus_rtcp_fix_ssrc(janus_rtcp_context *ctx, char *packet, int len, int fixs
 				if (!janus_rtcp_check_sr(rtcp, total))
 					return -2;
 				janus_rtcp_sr *sr = (janus_rtcp_sr *)rtcp;
-				/* If an RTCP context was provided, update it with info on this SR */
-				janus_rtcp_incoming_sr(ctx, sr);
+				/* Notice that sender info and report blocks are not processed here, as they
+				 * may refer to different media in a compound packet: that's what the
+				 * janus_rtcp_parse_sender_reports and janus_rtcp_parse_report_blocks
+				 * methods are for, instead */
 				if(fixssrc && newssrcl) {
 					sr->ssrc = htonl(newssrcl);
 					if (sr->header.rc > 0) {
@@ -590,8 +653,9 @@ int janus_rtcp_fix_ssrc(janus_rtcp_context *ctx, char *packet, int len, int fixs
 				if (!janus_rtcp_check_rr(rtcp, total))
 					return -2;
 				janus_rtcp_rr *rr = (janus_rtcp_rr *)rtcp;
-				/* If an RTCP context was provided, update it with info on this RR */
-				janus_rtcp_incoming_rr(ctx, rr);
+				/* Notice that report blocks are not processed here, as they may refer
+				 * to different media in a compound packet: that's what the
+				 * janus_rtcp_parse_report_blocks method is for, instead */
 				if(fixssrc && newssrcl) {
 					rr->ssrc = htonl(newssrcl);
 					if (rr->header.rc > 0) {
