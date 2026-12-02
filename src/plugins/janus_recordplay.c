@@ -2475,6 +2475,7 @@ playdone:
 			strftime(outstr, sizeof(outstr), "%Y-%m-%d %H:%M:%S", tmv);
 			rec->date = g_strdup(outstr);
 			/* Create the recordings */
+			janus_recorder *arc = NULL, *vrc = NULL;
 			if(audio) {
 				char filename[256];
 				if(filename_text != NULL) {
@@ -2483,12 +2484,13 @@ playdone:
 					g_snprintf(filename, 256, "rec-%"SCNu64"-audio", id);
 				}
 				rec->arc_file = g_strdup(filename);
-				janus_recorder *rc = janus_recorder_create(recordings_path, janus_audiocodec_name(rec->acodec), rec->arc_file);
+				arc = janus_recorder_create(recordings_path, janus_audiocodec_name(rec->acodec), rec->arc_file);
+				if(arc == NULL)
+					goto answer_recorder_error;
 				if(rec->audiolevel_ext_id > 0)
-					janus_recorder_add_extmap(rc, rec->audiolevel_ext_id, JANUS_RTP_EXTMAP_AUDIO_LEVEL);
+					janus_recorder_add_extmap(arc, rec->audiolevel_ext_id, JANUS_RTP_EXTMAP_AUDIO_LEVEL);
 				if(e2ee)
-					janus_recorder_encrypted(rc);
-				session->arc = rc;
+					janus_recorder_encrypted(arc);
 			}
 			if(video) {
 				char filename[256];
@@ -2498,14 +2500,20 @@ playdone:
 					g_snprintf(filename, 256, "rec-%"SCNu64"-video", id);
 				}
 				rec->vrc_file = g_strdup(filename);
-				janus_recorder *rc = janus_recorder_create_full(recordings_path,
+				vrc = janus_recorder_create_full(recordings_path,
 					janus_videocodec_name(rec->vcodec), rec->vfmtp, rec->vrc_file);
+				if(vrc == NULL)
+					goto answer_recorder_error;
 				if(rec->videoorient_ext_id > 0)
-					janus_recorder_add_extmap(rc, rec->videoorient_ext_id, JANUS_RTP_EXTMAP_VIDEO_ORIENTATION);
+					janus_recorder_add_extmap(vrc, rec->videoorient_ext_id, JANUS_RTP_EXTMAP_VIDEO_ORIENTATION);
 				if(e2ee)
-					janus_recorder_encrypted(rc);
-				session->vrc = rc;
+					janus_recorder_encrypted(vrc);
 			}
+			/* Only attach the recorders once they all exist */
+			janus_mutex_lock(&session->rec_mutex);
+			session->arc = arc;
+			session->vrc = vrc;
+			janus_mutex_unlock(&session->rec_mutex);
 			session->recorder = TRUE;
 			session->recording = rec;
 			session->sdp_version = 1;	/* This needs to be increased when it changes */
@@ -2513,6 +2521,20 @@ playdone:
 			g_hash_table_insert(recordings, janus_uint64_dup(rec->id), rec);
 			janus_mutex_unlock(&recordings_mutex);
 			janus_sdp_destroy(answer);
+			if(FALSE) {
+answer_recorder_error:
+				/* janus_recorder_create* fails, e.g., on relative paths or names that are too long */
+				if(arc != NULL)
+					janus_recorder_destroy(arc);
+				janus_sdp_destroy(answer);
+				janus_refcount_decrease(&rec->ref);
+				janus_recordplay_recording_destroy(rec);
+				janus_mutex_unlock(&recordings_mutex);
+				JANUS_LOG(LOG_ERR, "Could not create recorder\n");
+				error_code = JANUS_RECORDPLAY_ERROR_INVALID_RECORDING;
+				g_snprintf(error_cause, 512, "Could not create recorder");
+				goto error;
+			}
 			/* No JSEP to send back: the core has already processed the answer */
 			result = json_object();
 			json_object_set_new(result, "status", json_string("recording"));
