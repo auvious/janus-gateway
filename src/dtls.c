@@ -516,6 +516,10 @@ gint janus_dtls_srtp_init(const char *server_pem, const char *server_key, const 
 		dtls_pqc_enabled = FALSE;
 	}
 #endif
+	if(dtls_pqc_enabled)
+		JANUS_LOG(LOG_INFO, "DTLS key exchange: post-quantum enabled (X25519MLKEM768, X25519, P-256, P-384)\n");
+	else
+		JANUS_LOG(LOG_INFO, "DTLS key exchange: P-256 only (post-quantum disabled)\n");
 
 	/* Initialize libsrtp */
 	if(srtp_init() != srtp_err_status_ok) {
@@ -823,7 +827,7 @@ void janus_dtls_srtp_incoming_msg(janus_dtls_srtp *dtls, char *buf, uint16_t len
 #else
 		const char *group = NULL;
 #endif
-		JANUS_LOG(LOG_VERB, "[%"SCNu64"] DTLS established (%s, %s)\n", handle->handle_id,
+		JANUS_LOG(LOG_INFO, "[%"SCNu64"] DTLS established (%s, %s)\n", handle->handle_id,
 			SSL_get_version(dtls->ssl), group ? group : "unknown group");
 		/* Check the remote fingerprint */
 		X509 *rcert = SSL_get_peer_certificate(dtls->ssl);
